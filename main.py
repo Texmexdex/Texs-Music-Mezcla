@@ -7,7 +7,7 @@ import math
 import librosa # Using librosa for high-quality pitch shifting
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QPushButton,
                              QSlider, QLabel, QFileDialog, QListWidget, QListWidgetItem,
-                             QHBoxLayout, QGroupBox)
+                             QHBoxLayout, QGroupBox, QMessageBox)
 from PySide6.QtCore import Qt, Signal, QObject
 from PySide6.QtGui import QPainter, QColor, QBrush, QPen
 from PySide6.QtCore import QPointF
@@ -50,6 +50,12 @@ class AudioSlider(QWidget):
         self.sliderMoved.emit(self.slider_position)
         self.update()
 
+def _load_error_message(file_path, e):
+    """Text shown when an audio file can't be loaded: what failed, the error, and the usual fix."""
+    return (f"Could not load '{file_path}': {type(e).__name__}: {e}\n"
+            "If this is an MP3 (or ffmpeg/ffprobe is named in the error), pydub needs ffmpeg on PATH: "
+            "https://ffmpeg.org/download.html")
+
 # --- Audio Engine ---
 class AudioEngine(QObject):
     def __init__(self):
@@ -65,13 +71,17 @@ class AudioEngine(QObject):
         self.lock = threading.Lock()
         self.vocal_arrays = {}
         self.last_playback_frame = 0
+        self.last_load_error = None
 
     def set_instrumental(self, file_path):
         try:
             seg = AudioSegment.from_file(file_path).set_frame_rate(TARGET_SAMPLE_RATE).set_channels(TARGET_CHANNELS).set_sample_width(TARGET_SAMPLE_WIDTH)
             self.instrumental = seg
             return file_path.split('/')[-1]
-        except Exception as e: return None
+        except Exception as e:
+            self.last_load_error = _load_error_message(file_path, e)
+            print(self.last_load_error, file=sys.stderr)
+            return None
             
     def _redistribute_vocals(self):
         num_vocals = len(self.vocals)
@@ -88,7 +98,10 @@ class AudioEngine(QObject):
             self.vocals.append(vocal_data)
             self._redistribute_vocals()
             return vocal_data
-        except Exception as e: return None
+        except Exception as e:
+            self.last_load_error = _load_error_message(file_path, e)
+            print(self.last_load_error, file=sys.stderr)
+            return None
 
     def remove_vocal(self, index_to_remove):
         if 0 <= index_to_remove < len(self.vocals):
@@ -267,12 +280,17 @@ class MainWindow(QMainWindow):
     def stop_playback(self): self.audio_engine.stop()
     def load_instrumental(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Select Instrumental", "", "Audio Files (*.wav *.mp3)")
-        if file_path and (name := self.audio_engine.set_instrumental(file_path)): self.instrumental_label.setText(f"Instrumental: {name}")
+        if not file_path: return
+        if (name := self.audio_engine.set_instrumental(file_path)): self.instrumental_label.setText(f"Instrumental: {name}")
+        else: QMessageBox.warning(self, "Instrumental not loaded", self.audio_engine.last_load_error)
     def add_vocals(self):
         file_paths, _ = QFileDialog.getOpenFileNames(self, "Select Vocal Tracks", "", "Audio Files (*.wav *.mp3)")
         if not file_paths: return
         self.audio_engine.stop()
-        for path in file_paths: self.audio_engine.add_vocal(path)
+        failed = []
+        for path in file_paths:
+            if self.audio_engine.add_vocal(path) is None: failed.append(self.audio_engine.last_load_error)
+        if failed: QMessageBox.warning(self, "Some vocals not loaded", "\n\n".join(failed))
         self.vocal_list_widget.clear()
         for vocal in self.audio_engine.vocals: self.vocal_list_widget.addItem(QListWidgetItem(vocal['name']))
         self.update_blender_markers()
